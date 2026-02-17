@@ -39,15 +39,16 @@ import { IWorkbenchLayoutService, Parts } from '../../../../services/layout/brow
 import { ILifecycleService } from '../../../../services/lifecycle/common/lifecycle.js';
 import { IPreferencesService } from '../../../../services/preferences/common/preferences.js';
 import { IExtension, IExtensionsWorkbenchService } from '../../../extensions/common/extensions.js';
-import { ChatContextKeys } from '../../common/chatContextKeys.js';
+import { ChatContextKeys } from '../../common/actions/chatContextKeys.js';
 import { IChatModeService } from '../../common/chatModes.js';
-import { ChatAgentLocation, ChatModeKind } from '../../common/constants.js';
+import { IChatSessionsService } from '../../common/chatSessionsService.js';
+import { ChatAgentLocation, ChatConfiguration, ChatModeKind } from '../../common/constants.js';
 import { CHAT_CATEGORY, CHAT_SETUP_ACTION_ID, CHAT_SETUP_SUPPORT_ANONYMOUS_ACTION_ID } from '../actions/chatActions.js';
-import { AGENT_SESSIONS_VIEW_CONTAINER_ID } from '../agentSessions/agentSessions.js';
 import { ChatViewContainerId, IChatWidgetService } from '../chat.js';
 import { chatViewsWelcomeRegistry } from '../viewsWelcome/chatViewsWelcome.js';
 import { ChatSetupAnonymous } from './chatSetup.js';
 import { ChatSetupController } from './chatSetupController.js';
+import { GrowthSessionController, registerGrowthSession } from './chatSetupGrowthSession.js';
 import { AICodeActionsHelper, AINewSymbolNamesProvider, ChatCodeActionsProvider, SetupAgent } from './chatSetupProviders.js';
 import { ChatSetup } from './chatSetupRunner.js';
 
@@ -72,6 +73,8 @@ export class ChatSetupContribution extends Disposable implements IWorkbenchContr
 		@IExtensionsWorkbenchService private readonly extensionsWorkbenchService: IExtensionsWorkbenchService,
 		@IExtensionService private readonly extensionService: IExtensionService,
 		@IEnvironmentService private readonly environmentService: IEnvironmentService,
+		@IChatSessionsService private readonly chatSessionsService: IChatSessionsService,
+		@IConfigurationService private readonly configurationService: IConfigurationService,
 	) {
 		super();
 
@@ -84,6 +87,7 @@ export class ChatSetupContribution extends Disposable implements IWorkbenchContr
 		const controller = new Lazy(() => this._register(this.instantiationService.createInstance(ChatSetupController, context, requests)));
 
 		this.registerSetupAgents(context, controller);
+		this.registerGrowthSession(chatEntitlementService);
 		this.registerActions(context, requests, controller);
 		this.registerUrlLinkHandler();
 		this.checkExtensionInstallation(context);
@@ -126,9 +130,9 @@ export class ChatSetupContribution extends Disposable implements IWorkbenchContr
 						}
 
 						// Inline Agents
-						disposables.add(SetupAgent.registerDefaultAgents(this.instantiationService, ChatAgentLocation.Terminal, undefined, context, controller).disposable);
-						disposables.add(SetupAgent.registerDefaultAgents(this.instantiationService, ChatAgentLocation.Notebook, undefined, context, controller).disposable);
-						disposables.add(SetupAgent.registerDefaultAgents(this.instantiationService, ChatAgentLocation.EditorInline, undefined, context, controller).disposable);
+						disposables.add(SetupAgent.registerDefaultAgents(this.instantiationService, ChatAgentLocation.Terminal, ChatModeKind.Ask, context, controller).disposable);
+						disposables.add(SetupAgent.registerDefaultAgents(this.instantiationService, ChatAgentLocation.Notebook, ChatModeKind.Ask, context, controller).disposable);
+						disposables.add(SetupAgent.registerDefaultAgents(this.instantiationService, ChatAgentLocation.EditorInline, ChatModeKind.Ask, context, controller).disposable);
 					}
 
 					// Built-In Agent + Tool (unless installed, signed-in and enabled)
@@ -172,6 +176,37 @@ export class ChatSetupContribution extends Disposable implements IWorkbenchContr
 		this._register(Event.runAndSubscribe(context.onDidChange, () => updateRegistration()));
 	}
 
+	private registerGrowthSession(chatEntitlementService: ChatEntitlementService): void {
+		const growthSessionDisposables = markAsSingleton(new MutableDisposable());
+
+		const updateGrowthSession = () => {
+			const experimentEnabled = this.configurationService.getValue<boolean>(ChatConfiguration.GrowthNotificationEnabled) === true;
+			// Show for users who don't have the Copilot extension installed yet.
+			// Additional conditions (e.g., anonymous, entitlement) can be layered here.
+			const shouldShow = experimentEnabled && !chatEntitlementService.sentiment.installed;
+			if (shouldShow && !growthSessionDisposables.value) {
+				const disposables = new DisposableStore();
+				const controller = disposables.add(this.instantiationService.createInstance(GrowthSessionController));
+				if (!controller.isDismissed) {
+					disposables.add(registerGrowthSession(this.chatSessionsService, controller));
+					// Fully unregister when dismissed to prevent cached session from
+					// appearing during filtered model updates from other providers.
+					disposables.add(controller.onDidDismiss(() => {
+						growthSessionDisposables.clear();
+					}));
+					growthSessionDisposables.value = disposables;
+				} else {
+					disposables.dispose();
+				}
+			} else if (!shouldShow) {
+				growthSessionDisposables.clear();
+			}
+		};
+
+		this._register(chatEntitlementService.onDidChangeSentiment(() => updateGrowthSession()));
+		updateGrowthSession();
+	}
+
 	private registerActions(context: ChatEntitlementContext, requests: ChatEntitlementRequests, controller: Lazy<ChatSetupController>): void {
 
 		//#region Global Chat Setup Actions
@@ -205,7 +240,7 @@ export class ChatSetupContribution extends Disposable implements IWorkbenchContr
 				const configurationService = accessor.get(IConfigurationService);
 
 				await context.update({ hidden: false });
-				configurationService.updateValue(ChatTeardownContribution.CHAT_DISABLED_CONFIGURATION_KEY, false);
+				configurationService.updateValue(ChatConfiguration.AIDisabled, false);
 
 				if (mode) {
 					const chatWidget = await widgetService.revealWidget();
@@ -372,7 +407,7 @@ export class ChatSetupContribution extends Disposable implements IWorkbenchContr
 				if (focus) {
 					windowFocusListener.clear();
 
-					const entitlements = await requests.forceResolveEntitlement(undefined);
+					const entitlements = await requests.forceResolveEntitlement();
 					if (entitlements?.entitlement && isProUser(entitlements?.entitlement)) {
 						refreshTokens(commandService);
 					}
@@ -633,8 +668,6 @@ export class ChatTeardownContribution extends Disposable implements IWorkbenchCo
 
 	static readonly ID = 'workbench.contrib.chatTeardown';
 
-	static readonly CHAT_DISABLED_CONFIGURATION_KEY = 'chat.disableAIFeatures';
-
 	constructor(
 		@IChatEntitlementService chatEntitlementService: ChatEntitlementService,
 		@IConfigurationService private readonly configurationService: IConfigurationService,
@@ -657,7 +690,7 @@ export class ChatTeardownContribution extends Disposable implements IWorkbenchCo
 	}
 
 	private handleChatDisabled(fromEvent: boolean): void {
-		const chatDisabled = this.configurationService.inspect(ChatTeardownContribution.CHAT_DISABLED_CONFIGURATION_KEY);
+		const chatDisabled = this.configurationService.inspect(ChatConfiguration.AIDisabled);
 		if (chatDisabled.value === true) {
 			this.maybeEnableOrDisableExtension(typeof chatDisabled.workspaceValue === 'boolean' ? EnablementState.DisabledWorkspace : EnablementState.DisabledGlobally);
 			if (fromEvent) {
@@ -672,7 +705,7 @@ export class ChatTeardownContribution extends Disposable implements IWorkbenchCo
 
 		// Configuration changes
 		this._register(this.configurationService.onDidChangeConfiguration(e => {
-			if (!e.affectsConfiguration(ChatTeardownContribution.CHAT_DISABLED_CONFIGURATION_KEY)) {
+			if (!e.affectsConfiguration(ChatConfiguration.AIDisabled)) {
 				return;
 			}
 
@@ -688,7 +721,7 @@ export class ChatTeardownContribution extends Disposable implements IWorkbenchCo
 
 			const defaultChatExtension = this.extensionsWorkbenchService.local.find(value => ExtensionIdentifier.equals(value.identifier.id, defaultChat.chatExtensionId));
 			if (defaultChatExtension?.local && this.extensionEnablementService.isEnabled(defaultChatExtension.local)) {
-				this.configurationService.updateValue(ChatTeardownContribution.CHAT_DISABLED_CONFIGURATION_KEY, false);
+				this.configurationService.updateValue(ChatConfiguration.AIDisabled, false);
 			}
 		}));
 	}
@@ -707,12 +740,9 @@ export class ChatTeardownContribution extends Disposable implements IWorkbenchCo
 		const activeContainers = this.viewDescriptorService.getViewContainersByLocation(ViewContainerLocation.AuxiliaryBar).filter(
 			container => this.viewDescriptorService.getViewContainerModel(container).activeViewDescriptors.length > 0
 		);
-		const hasChatView = activeContainers.some(container => container.id === ChatViewContainerId);
-		const hasAgentSessionsView = activeContainers.some(container => container.id === AGENT_SESSIONS_VIEW_CONTAINER_ID);
 		if (
-			(activeContainers.length === 0) ||  										// chat view is already gone but we know it was there before
-			(activeContainers.length === 1 && (hasChatView || hasAgentSessionsView)) || // chat view or agent sessions is the only view which is going to go away
-			(activeContainers.length === 2 && hasChatView && hasAgentSessionsView) 		// both chat and agent sessions view are going to go away
+			(activeContainers.length === 0) ||  													// chat view is already gone but we know it was there before
+			(activeContainers.length === 1 && activeContainers.at(0)?.id === ChatViewContainerId) 	// chat view is the only view which is going to go away
 		) {
 			this.layoutService.setPartHidden(true, Parts.AUXILIARYBAR_PART); // hide if there are no views in the secondary sidebar
 		}
@@ -744,7 +774,7 @@ export class ChatTeardownContribution extends Disposable implements IWorkbenchCo
 			override async run(accessor: ServicesAccessor): Promise<void> {
 				const preferencesService = accessor.get(IPreferencesService);
 
-				preferencesService.openSettings({ jsonEditor: false, query: `@id:${ChatTeardownContribution.CHAT_DISABLED_CONFIGURATION_KEY}` });
+				preferencesService.openSettings({ jsonEditor: false, query: `@id:${ChatConfiguration.AIDisabled}` });
 			}
 		}
 
